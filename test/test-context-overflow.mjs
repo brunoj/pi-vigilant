@@ -513,6 +513,100 @@ section("8 — overflow error with contextPressureCompaction disabled falls back
 }
 
 // ---------------------------------------------------------------------------
+section("9 — compaction succeeds but nothing resumes the turn -> inject \".\"");
+// ---------------------------------------------------------------------------
+// The live failure this section exists for: three consecutive generations died on
+// the provider's context-overflow error. Each was followed by a compaction and then
+// NOTHING — the session sat idle until a human typed "." to nudge it. The host's
+// overflow recovery compacts and retries once per session; when the retry never
+// produces a turn, nothing in the host moves the session again.
+{
+  const { emit, sent, queue, compacted } = await loadExtension(EXT);
+  const llm = [{ role: "user", content: "Fix the auth bug.", timestamp: 1 }];
+  const ctx = { model: { contextWindow: 168000 } };
+  const resumeNudges = () => sent.filter((s) => s.msg.customType === "auto-continue-overflow-resume");
+
+  await startRun(emit, queue, llm, ctx);
+  await emit({ type: "agent_end", messages: [overflowError()] }, ctx);
+  check("NEGATIVE: nothing is nudged at agent_end (the host still owns recovery)", resumeNudges().length === 0);
+
+  // The host's own compaction SUCCEEDS (no session_compact_failed, so the
+  // bounded-slice fallback is never armed) and its retry produces no turn.
+  await emit({ type: "session_compact", reason: "overflow", willRetry: true }, ctx);
+  check("NEGATIVE: a compaction that will be retried by the host is not nudged", resumeNudges().length === 0);
+
+  await emit({ type: "agent_settled" }, ctx);
+  check("POSITIVE: the settled session is nudged to resume", resumeNudges().length === 1, `${resumeNudges().length}`);
+  check("the nudge is exactly \".\" — one token, not a paragraph", resumeNudges()[0]?.msg.content === ".");
+  check("it triggers a turn and is delivered as a follow-up", resumeNudges()[0]?.opts?.triggerTurn === true && resumeNudges()[0]?.opts?.deliverAs === "followUp");
+  check("it records why it fired", resumeNudges()[0]?.msg.details?.kind === "overflow_resume");
+
+  // The nudge is delivered; the resumed turn produces output.
+  await startRun(emit, queue, llm, ctx);
+  await emit({ type: "agent_end", messages: [assistantMsg({ stopReason: "stop", text: "Done.", toolCalls: 1 })] }, ctx);
+  await emit({ type: "agent_settled" }, ctx);
+  check("NEGATIVE: a successful turn clears the pending resume (no second nudge)", resumeNudges().length === 1, `${resumeNudges().length}`);
+}
+
+// ---------------------------------------------------------------------------
+section("9a — a host retry that DOES resume must not be nudged again");
+// ---------------------------------------------------------------------------
+// The flag is set on the overflow error, so it has to be cleared by real progress.
+// Otherwise the host's own successful retry would be followed by a redundant "."
+// — a nudge for a turn that already resumed.
+{
+  const { emit, sent, queue, compacted } = await loadExtension(EXT);
+  const llm = [{ role: "user", content: "Fix the auth bug.", timestamp: 1 }];
+  const ctx = { model: { contextWindow: 168000 } };
+  const resumeNudges = () => sent.filter((s) => s.msg.customType === "auto-continue-overflow-resume");
+
+  await startRun(emit, queue, llm, ctx);
+  await emit({ type: "agent_end", messages: [overflowError()] }, ctx);
+  await emit({ type: "session_compact", reason: "overflow", willRetry: true }, ctx);
+  // The host's retry runs and succeeds.
+  await startRun(emit, queue, llm, ctx);
+  await emit({ type: "agent_end", messages: [assistantMsg({ stopReason: "stop", text: "Done.", toolCalls: 1 })] }, ctx);
+  await emit({ type: "agent_settled" }, ctx);
+  check("NEGATIVE: a successful turn clears the pending resume, so no nudge is injected", resumeNudges().length === 0, `${resumeNudges().length}`);
+}
+
+// ---------------------------------------------------------------------------
+section("9b — the resume nudge is bounded, so a stuck context cannot loop");
+// ---------------------------------------------------------------------------
+{
+  const ext = extWithConfig({ maxContextPressureCompactions: 2 });
+  const { emit, sent, queue, compacted } = await loadExtension(ext);
+  const llm = [{ role: "user", content: "Fix the auth bug.", timestamp: 1 }];
+  const ctx = { model: { contextWindow: 168000 } };
+  const resumeNudges = () => sent.filter((s) => s.msg.customType === "auto-continue-overflow-resume");
+
+  await startRun(emit, queue, llm, ctx);
+  for (let i = 0; i < 5; i++) {
+    await emit({ type: "agent_end", messages: [overflowError()] }, ctx);
+    await emit({ type: "agent_settled" }, ctx);
+    // The host delivers the queued nudge and starts a new run; that run fails on
+    // the same overflow. Without this the followUp stays pending and agent_end's
+    // `hasPendingMessages` guard would short-circuit every later iteration.
+    await startRun(emit, queue, llm, ctx);
+  }
+  check("at most maxContextPressureCompactions nudges are injected", resumeNudges().length === 2, `${resumeNudges().length}`);
+}
+
+// ---------------------------------------------------------------------------
+section("9c — a non-overflow error is never nudged with \".\"");
+// ---------------------------------------------------------------------------
+{
+  const { emit, sent, queue, compacted } = await loadExtension(EXT);
+  const llm = [{ role: "user", content: "Fix the auth bug.", timestamp: 1 }];
+  const ctx = { model: { contextWindow: 168000 } };
+  await startRun(emit, queue, llm, ctx);
+  await emit({ type: "agent_end", messages: [transientError()] }, ctx);
+  await emit({ type: "agent_settled" }, ctx);
+  check("NEGATIVE: a transient error keeps the ordinary continuation path",
+    sent.filter((s) => s.msg.customType === "auto-continue-overflow-resume").length === 0);
+}
+
+// ---------------------------------------------------------------------------
 const failed = results.filter((r) => !r.cond);
 console.log(`\n${results.length - failed.length}/${results.length} passed`);
 for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });

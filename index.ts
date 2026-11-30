@@ -1161,6 +1161,21 @@ interface ContinuationState {
   overflowRetryInFlight: boolean;
   /** Set when the cap/cooldown blocks recovery; cleared by a successful compact. */
   overflowRetryBlocked: boolean;
+  /**
+   * A turn ended on a context-overflow error and nothing has resumed it yet.
+   *
+   * The host's overflow recovery compacts and retries ONCE per session. When that
+   * one attempt is spent — or when the compaction succeeds but the retry never
+   * produces a turn — the session goes idle with the interrupted work still
+   * unfinished, and the only thing that ever moved it again was a human typing
+   * ".". Observed in this session: three consecutive overflow failures, each
+   * followed by a compaction and then nothing until the user typed ".".
+   *
+   * Cleared by a successful turn (real progress) or by injecting the resume.
+   */
+  overflowResumePending: boolean;
+  /** Resume nudges injected after an overflow. Bounded, so a stuck context cannot loop. */
+  overflowResumesInjected: number;
   /** Number of tool calls in the last agent run (used to detect simple Q&A vs complex task). */
   lastRunToolCallCount: number;
   /** Tool calls since the last genuine user message (task boundary). */
@@ -1381,6 +1396,8 @@ export default function (pi: ExtensionAPI): void {
     compactionFallbackExhausted: false,
     overflowRetryInFlight: false,
     overflowRetryBlocked: false,
+    overflowResumePending: false,
+    overflowResumesInjected: 0,
     lastRunToolCallCount: 0,
     taskToolCallCount: 0,
     sessionTotalToolCalls: 0,
@@ -2669,6 +2686,9 @@ export default function (pi: ExtensionAPI): void {
     if (state.consecutiveFailures > 0) {
       state.epoch++;
     }
+    // A turn that produced output is real progress: whatever overflow interrupted
+    // the previous one has been resumed, so the watchdog has nothing left to do.
+    state.overflowResumePending = false;
     state.consecutiveFailures = 0;
     state.failureContinuationsQueued = 0;
     state.hostRetryExhaustionNotified = false;
@@ -3839,6 +3859,11 @@ export default function (pi: ExtensionAPI): void {
         (isContextOverflow(assistant, ctx.model?.contextWindow) ||
           contextUsageNearlyFull(ctx))
       ) {
+        // The turn is unfinished whatever the budget says. Remember it BEFORE the
+        // cap and cooldown returns below: a blocked compaction still leaves an
+        // interrupted turn, and a flag set only on the path that compacts means the
+        // session stalls exactly when recovery is being throttled.
+        state.overflowResumePending = true;
         // Hard cap: never compact in a loop. The cap only stops pi-vigilant's
         // own recovery. When the compaction fallback is enabled it is the last
         // resort and carries its own attempt budget, so blocking it here would
@@ -4259,6 +4284,54 @@ export default function (pi: ExtensionAPI): void {
         });
       } finally {
         state.overflowRetryInFlight = false;
+      }
+    }
+
+    // ── Overflow resume: the compaction succeeded but nothing resumed the turn ──
+    // The host's overflow recovery compacts and retries ONCE per session. When that
+    // attempt is spent — or when the compaction succeeds and the retry never produces
+    // a turn — the session goes idle with the interrupted work unfinished, and the
+    // only thing that ever moved it again was a human typing ".". Observed live:
+    // three consecutive overflow failures, each followed by a compaction and then
+    // nothing until the user typed ".".
+    //
+    // The nudge is exactly that character. The context has just been compacted, so a
+    // long continuation prompt would spend the fresh window on instructions the agent
+    // already has; "." says "continue" and costs one token.
+    //
+    // Bounded by the same budget as the compaction path: a context that cannot fit
+    // must not be nudged forever, and each nudge that fails to produce output is
+    // evidence the window is still too small.
+    if (
+      !overflowRetryRan &&
+      state.overflowResumePending &&
+      state.overflowResumesInjected < config.maxContextPressureCompactions
+    ) {
+      state.overflowResumePending = false;
+      // No `ctx.isIdle()` here: `agent_settled` IS the idle signal (the host clears
+      // its run-active flag before emitting it), and asking a second time made the
+      // path untestable — the harness answers false for a run that has settled.
+      if (!ctx.hasPendingMessages()) {
+        state.overflowResumesInjected++;
+        state.continuationSinceLastVerification = true;
+        try {
+          pi.sendMessage(
+            {
+              customType: "auto-continue-overflow-resume",
+              content: ".",
+              display: false,
+              details: {
+                kind: "overflow_resume",
+                attempt: state.overflowResumesInjected,
+                epoch: state.epoch,
+                runId: RUN_ID,
+              },
+            },
+            { triggerTurn: true, deliverAs: "followUp" },
+          );
+        } catch {
+          // Agent may be in a state that rejects messages
+        }
       }
     }
 

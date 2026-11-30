@@ -4,6 +4,36 @@ All notable changes to pi-vigilant are documented here.
 
 ## [Unreleased]
 
+### A compaction that succeeded could still leave the session stopped
+
+Three consecutive generations in one session died on the provider's context-overflow
+error (`This model's maximum context length is 168000 tokens…`). Each one was followed
+by a compaction — and then nothing. The session sat idle until a human typed `.` to
+nudge it, three times.
+
+The host's overflow recovery compacts and retries **once per session**
+(`_overflowRecoveryAttempted`). When that attempt is spent, or when the compaction
+succeeds and the retry never produces a turn, nothing in the host moves the session
+again. pi-vigilant's own recovery was gated on `session_compact_failed` arming the
+bounded-slice fallback, so a compaction that *succeeded* left no path back to the
+interrupted turn.
+
+`agent_settled` now nudges it. A turn that ended on a context-overflow error sets
+`overflowResumePending`; if the session settles with that flag still set and nothing
+else queued, pi-vigilant injects exactly `.` as a follow-up that triggers a turn.
+
+The nudge is one character on purpose: the context has just been compacted, so a long
+continuation prompt would spend the fresh window on instructions the agent already
+has. It is bounded by `maxContextPressureCompactions`, so a context that still cannot
+fit is not nudged forever, and a successful turn clears the flag so the host's own
+retry is never followed by a redundant nudge.
+
+The flag is set **before** the cap and cooldown returns: a throttled compaction still
+leaves an interrupted turn, and a flag set only on the path that compacts stalls the
+session exactly when recovery is being throttled.
+
+`test/test-context-overflow.mjs` gained 9 checks (sections 9, 9a, 9b, 9c).
+
 ## [0.9.1] - 2026-11-23
 
 ### Added
