@@ -4,6 +4,13 @@ All notable changes to pi-vigilant are documented here.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-11-30
+
+### Added
+
+- (describe changes for 0.9.2)
+
+
 ### A compaction that succeeded could still leave the session stopped
 
 Three consecutive generations in one session died on the provider's context-overflow
